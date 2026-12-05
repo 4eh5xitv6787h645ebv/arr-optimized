@@ -126,6 +126,34 @@ namespace NzbDrone.Core.Test.OptimizationTests
         }
 
         [Test]
+        public void should_reload_cache_only_setting_from_database_and_respect_environment_override()
+        {
+            Subject.Refresh();
+            Subject.Save(new Dictionary<string, object>
+            {
+                { "CacheHitHeader", "X-Search-Cache" },
+                { "CacheOnlyDuringCooldown", true }
+            });
+
+            Db.All<Config>().Single(c => c.Key == "optimizecacheonlyduringcooldown").Value.Should().Be("true");
+            OptimizeSettings.Current.CacheOnlyDuringCooldown.Should().BeTrue();
+
+            OptimizeSettings.Current = null;
+            var restarted = NewService();
+            restarted.Handle(new ApplicationStartedEvent());
+            restarted.Current.RateLimit.UsesCacheOnlyDuringCooldown.Should().BeTrue();
+
+            _environment[IndexerRateLimitOptions.CacheOnlyDuringCooldownVariable] = "false";
+            restarted.Refresh();
+            restarted.Current.RateLimit.UsesCacheOnlyDuringCooldown.Should().BeFalse();
+            restarted.GetSettings().Single(s => s.Name == "CacheOnlyDuringCooldown").Locked.Should().BeTrue();
+
+            _environment.Clear();
+            restarted.Refresh();
+            restarted.Current.RateLimit.UsesCacheOnlyDuringCooldown.Should().BeTrue();
+        }
+
+        [Test]
         public void saving_the_same_values_should_not_write_or_publish()
         {
             Subject.Refresh();
@@ -143,11 +171,17 @@ namespace NzbDrone.Core.Test.OptimizationTests
             Subject.Save(new Dictionary<string, object> { { "CfCacheCapacity", 1234 } });
 
             var configService = Mocker.Resolve<IConfigService>();
-            configService.SaveConfigDictionary(new Dictionary<string, object> { { "RssSyncInterval", 30 }, { "CfCacheCapacity", 99 } });
+            configService.SaveConfigDictionary(new Dictionary<string, object>
+            {
+                { "RssSyncInterval", 30 },
+                { "CfCacheCapacity", 99 },
+                { "OptimizeCacheOnlyDuringCooldown", true }
+            });
             Subject.Handle(new ConfigSavedEvent());
 
             configService.RssSyncInterval.Should().Be(30);
             OptimizeSettings.Current.CfCacheCapacity.Should().Be(1234);
+            OptimizeSettings.Current.CacheOnlyDuringCooldown.Should().BeFalse();
         }
     }
 }

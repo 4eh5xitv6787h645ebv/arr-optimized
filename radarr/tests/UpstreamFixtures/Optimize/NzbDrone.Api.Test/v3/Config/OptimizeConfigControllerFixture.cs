@@ -95,6 +95,37 @@ namespace NzbDrone.Api.Test.v3.Config
         }
 
         [Test]
+        public void cache_only_cooldown_and_multiple_hit_values_should_round_trip_and_reset()
+        {
+            _controller.GetOptimizeConfig().CacheOnlyDuringCooldown.Should().BeFalse();
+
+            var change = new OptimizeConfigResource
+            {
+                Id = 1,
+                CacheHitHeader = "X-Search-Cache",
+                CacheHitValue = "HIT, STALE",
+                CacheOnlyDuringCooldown = true
+            };
+            Assert.DoesNotThrow(() => _controller.OnActionExecuting(PutContext(change)));
+            var saved = Put(change);
+
+            saved.CacheOnlyDuringCooldown.Should().BeTrue();
+            saved.CacheHitValue.Should().Be("HIT, STALE");
+            _controller.GetOptimizeConfig().CacheOnlyDuringCooldown.Should().BeTrue();
+            IndexerRateLimitOptions.Current.UsesCacheOnlyDuringCooldown.Should().BeTrue();
+            var status = _controller.GetOptimizeStatus();
+            status.Features.Should().Contain(f => f.Name == "Cache-only during cooldown" && f.Active);
+            status.Counters.Should().Contain(c => c.Name == "cacheOnlyCooldownQueries");
+
+            var reset = Put(new OptimizeConfigResource { Id = 1, CacheOnlyDuringCooldown = null, CacheHitValue = "" });
+
+            reset.CacheOnlyDuringCooldown.Should().BeFalse();
+            reset.Tunables.Single(t => t.Name == OptimizeTunables.CacheOnlyDuringCooldown).Source.Should().Be("default");
+            IndexerRateLimitOptions.Current.CacheHitValue.Should().Be("HIT");
+            _controller.GetOptimizeConfig().CacheOnlyDuringCooldown.Should().BeFalse();
+        }
+
+        [Test]
         public void put_should_save_apply_and_return_the_new_values()
         {
             var resource = _controller.GetOptimizeConfig();
@@ -297,7 +328,7 @@ namespace NzbDrone.Api.Test.v3.Config
 
             resource.IndexerRateLimitMs = 10_001;
             resource.CacheHitHeader = "bad header";
-            resource.CacheHitValue = "HIT,MISS";
+            resource.CacheHitValue = "HIT,";
             resource.FfprobeCacheSettleSeconds = 4;
             resource.CustomFormatCacheCapacity = -1;
 

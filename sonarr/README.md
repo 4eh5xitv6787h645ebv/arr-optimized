@@ -6,7 +6,8 @@ every other file is stock. The release decision logic is unchanged: given the sa
 releases are accepted or rejected for the same reasons, with the same custom formats and scores.
 Patches 0001–0004 make decisions faster; 0005–0010 add an opt-in indexer rate-limit setting,
 smaller speed-ups and fixes for upstream bugs outside the decision path; 0011 adds the
-Settings > Optimize page; 0012 makes the ffprobe cache forget files the app replaces. Where a fix
+Settings > Optimize page; 0012 makes the ffprobe cache forget files the app replaces; 0013 adds
+comma-separated cache-hit values and opt-in cache-only searches during indexer cooldown. Where a fix
 changes normal operation or the media info that decisions later use, the entry says so.
 
 | | |
@@ -106,6 +107,14 @@ There is no `0002` any more (see below); the numbers of the others are kept so l
     entries for the paths involved, and a probe that overlapped such an event is not stored. With
     "Change File Date" an upgrade imported to the same path gets the old file's modification time,
     so a new file of the same size could otherwise get the old file's media info.
+12. `0013` **Cache-only searches during cooldown and multi-value cache hit header.** Extends
+    `ARR_INDEXER_CACHE_HIT_VALUE` (`CacheHitValue`) to accept a comma-separated list of values
+    (for example `HIT,STALE,SOFT-ERROR`) and adds opt-in `CacheOnlyDuringCooldown`
+    (`ARR_INDEXER_CACHE_ONLY_DURING_COOLDOWN`, default off). When enabled with a cache-hit header,
+    searches dispatch cooled-down indexers in an `AsyncLocal` cache-only scope sending
+    `X-Search-Cache-Only: 1` without touching cooldown/health status or `LastSearchTime` when all
+    indexers are blocked, skipping uncached `t=caps` fetches, and stopping if a proxy does not
+    confirm a cache-only/cache-hit response.
 
 Patch `0002` (cache `Database.DatabaseType`) was removed. It had no effect in the running app:
 repositories receive `MainDatabase`, which already reads the type once at startup. Its runner test
@@ -125,7 +134,8 @@ sweep exists only here, the release-profile cache only in Radarr).
 |---|---|---|---|---|
 | Indexer request spacing | `ARR_INDEXER_RATE_LIMIT_MS` | 2000 ms (stock) | page 0–10000, variable 0–86400000 | indexer types with their own limit (BroadcasTheNet: 5000 ms) keep it |
 | Cache hit header | `ARR_INDEXER_CACHE_HIT_HEADER` | empty = off | header name (RFC 9110 token), up to 256 chars | see `0005` |
-| Cache hit value | `ARR_INDEXER_CACHE_HIT_VALUE` | `HIT` | no `,`, `;` or control characters, up to 256 chars | compared without regard to case |
+| Cache hit value | `ARR_INDEXER_CACHE_HIT_VALUE` | `HIT` | comma-separated list of non-empty values without `;` or control characters, up to 256 chars | compared without regard to case |
+| Cache-only during cooldown | `ARR_INDEXER_CACHE_ONLY_DURING_COOLDOWN` | `false` | `true`/`false` (also yes/no, 1/0, on/off) | requires a cache hit header; sends `X-Search-Cache-Only: 1` |
 | ffprobe time limit | `ARR_FFPROBE_TIMEOUT_MINUTES` | 15 min | 0–1440, 0 = no limit | 0 calls `FFProbe.Analyse`/`GetFrames` exactly as stock |
 | Grab spacing | `ARR_GRAB_SPACING_MS` | 2000 ms | 0–60000 | 2000 makes exactly the stock `WaitAndPulseAsync(host, 2 s)` call |
 | Custom-format cache entries | `ARR_CF_CACHE_CAPACITY` | 50000 | 0–1000000, 0 = off | off = the stock evaluation, nothing cached |
@@ -314,5 +324,9 @@ old patch applied cleanly. For the next rebase:
   with another version's UI.
 - **`0012`.** `VideoFileInfoReader` gains three `IHandle<>` interfaces (additive); keep them on the
   class that owns `_probeCache`.
+- **`0013`.** `ReleaseSearchService.Dispatch` keeps stock behavior when disabled; hooks
+  `HttpIndexerBase` (`FetchReleases`, `FetchIndexerResponse`), `NewznabCapabilitiesProvider`,
+  `IndexerCacheHitRateLimiter`, `IndexerRateLimitOptions`, and adds `CacheOnlyDuringCooldown` on
+  Settings > Optimize (no extra properties on `IConfigService`).
 - Version-pinned: the DLLs and the UI must only ever be used with the base image of the same Sonarr
   version.

@@ -67,6 +67,7 @@ namespace NzbDrone.Core.Test.OptimizationTests
         {
             OptimizeSettingDefinitions.Get("CacheHitHeader").DefaultValue.Should().Be(string.Empty);
             OptimizeSettingDefinitions.Get("CacheHitValue").DefaultValue.Should().Be("HIT");
+            OptimizeSettingDefinitions.Get("CacheOnlyDuringCooldown").DefaultValue.Should().Be(false);
             OptimizeSettingDefinitions.Get("DecisionMemoEnabled").DefaultValue.Should().Be(true);
         }
 
@@ -75,7 +76,7 @@ namespace NzbDrone.Core.Test.OptimizationTests
         {
             OptimizeSettingDefinitions.All.Where(d => d.Type == OptimizeValueType.Integer).Select(d => d.Name)
                 .Should().BeEquivalentTo(Table.Select(row => (string)row[0]));
-            OptimizeSettingDefinitions.All.Should().HaveCount(18);
+            OptimizeSettingDefinitions.All.Should().HaveCount(19);
         }
 
         // Values below these warn on the page (risky), values above the others warn about memory.

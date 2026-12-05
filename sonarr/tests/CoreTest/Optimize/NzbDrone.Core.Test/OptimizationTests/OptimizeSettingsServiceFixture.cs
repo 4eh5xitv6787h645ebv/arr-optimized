@@ -263,7 +263,16 @@ namespace NzbDrone.Core.Test.OptimizationTests
         [TestCase("CacheHitHeader", "X-Search-Cache:", false)]
         [TestCase("CacheHitHeader", "X-Säarch", false)]
         [TestCase("CacheHitValue", "HIT", true)]
-        [TestCase("CacheHitValue", "HIT, MISS", false)]
+        [TestCase("CacheHitValue", "HIT, MISS", true)]
+        [TestCase("CacheHitValue", "", true)]
+        [TestCase("CacheHitValue", "HIT,", false)]
+        [TestCase("CacheHitValue", ",HIT", false)]
+        [TestCase("CacheHitValue", ",", false)]
+        [TestCase("CacheHitValue", "HIT,,STALE", false)]
+        [TestCase("CacheHitValue", "HIT, ,STALE", false)]
+        [TestCase("CacheHitValue", "HIT;STALE", false)]
+        [TestCase("CacheHitValue", "\tHIT", false)]
+        [TestCase("CacheHitValue", "\t", false)]
         [TestCase("CacheHitValue", "a;b", false)]
         [TestCase("CacheHitValue", "a\tb", false)]
         public void validation_should_check_header_name_and_value(string name, string value, bool valid)
@@ -271,6 +280,25 @@ namespace NzbDrone.Core.Test.OptimizationTests
             Subject.Refresh();
 
             Subject.Validate(new Dictionary<string, object> { { name, value } }).Should().HaveCount(valid ? 0 : 1);
+        }
+
+        [Test]
+        public void cache_hit_value_should_be_limited_to_256_characters_and_reset_on_empty()
+        {
+            Subject.Refresh();
+            var maximum = new string('H', 256);
+            var values = new Dictionary<string, object> { { "CacheHitValue", maximum } };
+
+            Subject.Validate(values).Should().BeEmpty();
+            Subject.Save(values);
+            Subject.Current.RateLimit.CacheHitValues.Should().ContainSingle().Which.Should().Be(maximum);
+
+            values["CacheHitValue"] = maximum + " ";
+            Subject.Validate(values).Should().ContainSingle().Which.Name.Should().Be("CacheHitValue");
+
+            values["CacheHitValue"] = string.Empty;
+            Subject.Save(values);
+            Subject.Current.RateLimit.CacheHitValue.Should().Be("HIT");
         }
 
         [Test]

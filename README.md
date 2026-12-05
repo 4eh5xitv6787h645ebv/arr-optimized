@@ -175,7 +175,8 @@ exists only there.
 |---|---|---|---|
 | Indexer request spacing | `ARR_INDEXER_RATE_LIMIT_MS` | 2000 ms (stock) | page 0–10000 ms, variable 0–86400000 ms |
 | Cache hit header | `ARR_INDEXER_CACHE_HIT_HEADER` | empty = off (stock) | an HTTP header name, up to 256 characters |
-| Cache hit value | `ARR_INDEXER_CACHE_HIT_VALUE` | `HIT` | one value without `,` or `;`, up to 256 characters |
+| Cache hit value | `ARR_INDEXER_CACHE_HIT_VALUE` | `HIT` | one value or a comma-separated list without `;`, up to 256 characters |
+| Cache-only during cooldown | `ARR_INDEXER_CACHE_ONLY_DURING_COOLDOWN` | Off (`false`, stock) | `true` / `false` (on/off, yes/no, 1/0; requires cache hit header) |
 | ffprobe time limit | `ARR_FFPROBE_TIMEOUT_MINUTES` | 15 min (stock: none) | 0–1440 (0 = no limit, as stock) |
 | Grab spacing | `ARR_GRAB_SPACING_MS` | 2000 ms (stock) | 0–60000 ms |
 | Custom-format cache entries | `ARR_CF_CACHE_CAPACITY` | 50000 | 0–1000000 (0 = off) |
@@ -226,15 +227,21 @@ services:
     environment:
       - ARR_INDEXER_RATE_LIMIT_MS=500             # wait between requests to one indexer (stock: 2000)
       - ARR_INDEXER_CACHE_HIT_HEADER=X-Cache      # optional: header your caching proxy sets
-      # - ARR_INDEXER_CACHE_HIT_VALUE=HIT         # value that means "served from cache" (default HIT)
+      # - ARR_INDEXER_CACHE_HIT_VALUE=HIT,STALE   # comma-separated values that mean "served from cache" (default HIT)
+      # - ARR_INDEXER_CACHE_ONLY_DURING_COOLDOWN=true # query cooled-down indexers with X-Search-Cache-Only: 1
 ```
 
 - `ARR_INDEXER_RATE_LIMIT_MS` (0 to 86400000; 0 to 10000 on the page) applies to indexer types that
   don't set their own limit. Types with their own limit (for example BroadcasTheNet or
   PassThePopcorn) keep it. On Radarr, TorrentPotato (which fixed 2 s) follows the setting.
-- `ARR_INDEXER_CACHE_HIT_HEADER`: a response with this header set to `HIT` (or the value you set)
-  was answered by your cache, so the next request to that indexer does not wait for it. Grabs
-  still wait as on stock. The cache-hit value also applies when the header is set on the page.
+- `ARR_INDEXER_CACHE_HIT_HEADER`: a response whose header tokens match `ARR_INDEXER_CACHE_HIT_VALUE`
+  (single value or comma-separated list, default `HIT`) was answered by your cache, so the next request
+  to that indexer does not wait for it. Grabs still wait as on stock. The cache-hit value also applies
+  when the header is set on the page.
+- `ARR_INDEXER_CACHE_ONLY_DURING_COOLDOWN`: when enabled alongside a cache hit header, automatic and
+  interactive searches still query indexers currently in cooldown with `X-Search-Cache-Only: 1` (so a
+  caching proxy can return cached/stale releases without contacting upstream or changing the indexer's
+  cooldown). Responses must confirm a cache-only or cache-hit status, or the search stops early.
 - Grabs (downloading the `.torrent`/`.nzb`) from one host stay at least 2 seconds apart, as on
   stock, unless you change the grab spacing.
 - An invalid value is logged as a warning and ignored. When a setting is active, the app logs it

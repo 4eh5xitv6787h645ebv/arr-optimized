@@ -60,6 +60,29 @@ namespace NzbDrone.Core.Test.OptimizeTests
         }
 
         [Test]
+        public void cache_only_cooldown_should_survive_reload_and_reset()
+        {
+            Subject.OptimizeCacheOnlyDuringCooldown.Should().BeNull();
+            var service = new OptimizeSettingsService(Subject, new Mock<IVideoFileInfoReader>().Object, TestLogger);
+
+            service.Save(new System.Collections.Generic.Dictionary<string, object>
+            {
+                [OptimizeTunables.CacheHitHeader] = "X-Search-Cache",
+                [OptimizeTunables.CacheOnlyDuringCooldown] = true
+            });
+
+            var restarted = Restarted();
+            restarted.OptimizeCacheOnlyDuringCooldown.Should().BeTrue();
+            Db.All<Config>().Should().Contain(c => c.Key == "optimizecacheonlyduringcooldown" && c.Value == "true");
+            var restartedService = new OptimizeSettingsService(restarted, new Mock<IVideoFileInfoReader>().Object, TestLogger);
+            restartedService.Reload().RateLimit.UsesCacheOnlyDuringCooldown.Should().BeTrue();
+
+            restarted.OptimizeCacheOnlyDuringCooldown = null;
+            restartedService.Reload().RateLimit.UsesCacheOnlyDuringCooldown.Should().BeFalse();
+            Restarted().OptimizeCacheOnlyDuringCooldown.Should().BeNull();
+        }
+
+        [Test]
         public void other_keys_should_be_refused()
         {
             Assert.Throws<ArgumentException>(() => Subject.SetOptimizeValue("ApiKey", "x"));
