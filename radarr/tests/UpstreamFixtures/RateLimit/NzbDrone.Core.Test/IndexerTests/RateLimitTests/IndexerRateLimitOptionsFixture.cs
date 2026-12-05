@@ -133,8 +133,25 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
             ExceptionVerification.ExpectedWarns(1);
         }
 
-        [TestCase("HIT, MISS")]
-        [TestCase("a;b")]
+        [Test]
+        public void should_parse_and_deduplicate_cache_hit_values()
+        {
+            _variables[IndexerRateLimitOptions.CacheHitHeaderVariable] = "X-Search-Cache";
+            _variables[IndexerRateLimitOptions.CacheHitValueVariable] = " HIT, STALE, hit, SOFT-ERROR, CACHE-ONLY-MISS ";
+
+            var options = Parse();
+
+            options.CacheHitValue.Should().Be("HIT, STALE, hit, SOFT-ERROR, CACHE-ONLY-MISS");
+            options.CacheHitValues.Should().HaveCount(4);
+            options.CacheHitValues.Contains("stale").Should().BeTrue();
+            options.CacheHitValues.Contains("CACHE-ONLY-MISS").Should().BeTrue();
+        }
+
+        [TestCase("HIT,")]
+        [TestCase(",HIT")]
+        [TestCase("HIT,,STALE")]
+        [TestCase(",")]
+        [TestCase("HIT;STALE")]
         public void invalid_hit_value_should_warn_and_use_default(string value)
         {
             _variables[IndexerRateLimitOptions.CacheHitHeaderVariable] = "X-Search-Cache";

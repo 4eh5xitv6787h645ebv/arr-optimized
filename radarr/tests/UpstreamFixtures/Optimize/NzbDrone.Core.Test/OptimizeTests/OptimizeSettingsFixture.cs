@@ -56,6 +56,7 @@ namespace NzbDrone.Core.Test.OptimizeTests
             settings.RateLimit.BaseRateLimit.Should().Be(TimeSpan.FromSeconds(2));
             settings.RateLimit.GrabSpacing.Should().Be(TimeSpan.FromSeconds(2));
             settings.RateLimit.RefundsCacheHits.Should().BeFalse();
+            settings.RateLimit.CacheOnlyDuringCooldown.Should().BeFalse();
             settings.FfprobeTimeout.Should().Be(TimeSpan.FromMinutes(15));
             settings.CustomFormatCacheCapacity.Should().Be(CustomFormatMatchCache.Capacity);
             settings.CustomFormatCacheSlidingMs.Should().Be(CustomFormatMatchCache.SlidingMs);
@@ -230,10 +231,51 @@ namespace NzbDrone.Core.Test.OptimizeTests
             (error == null).Should().Be(valid);
         }
 
+        [TestCase(256, true)]
+        [TestCase(257, false)]
+        public void cache_hit_value_should_bound_the_original_input(int length, bool valid)
+        {
+            var text = "HIT" + new string(' ', length - 3);
+            var tunable = OptimizeTunables.Get(OptimizeTunables.CacheHitValue);
+
+            (tunable.TryParse(text, false, out _) == null).Should().Be(valid);
+        }
+
+        [Test]
+        public void environment_should_override_saved_cooldown_setting_and_require_a_header()
+        {
+            _saved[Key(OptimizeTunables.CacheOnlyDuringCooldown)] = "false";
+            _environment[IndexerRateLimitOptions.CacheOnlyDuringCooldownVariable] = "1";
+
+            var settings = Build();
+
+            settings[OptimizeTunables.CacheOnlyDuringCooldown].Source.Should().Be(OptimizeValueSource.Environment);
+            settings.IsLocked(OptimizeTunables.CacheOnlyDuringCooldown).Should().BeTrue();
+            settings.RateLimit.CacheOnlyDuringCooldown.Should().BeTrue();
+            settings.RateLimit.IsStock.Should().BeFalse();
+            settings.RateLimit.UsesCacheOnlyDuringCooldown.Should().BeFalse();
+
+            _environment[IndexerRateLimitOptions.CacheHitHeaderVariable] = "X-Search-Cache";
+            Build().RateLimit.UsesCacheOnlyDuringCooldown.Should().BeTrue();
+
+            _saved[Key(OptimizeTunables.CacheOnlyDuringCooldown)] = "true";
+            _environment[IndexerRateLimitOptions.CacheOnlyDuringCooldownVariable] = "off";
+            Build().RateLimit.UsesCacheOnlyDuringCooldown.Should().BeFalse();
+        }
+
         [TestCase("HIT", true)]
         [TestCase("hit", true)]
-        [TestCase("HIT,MISS", false)]
-        [TestCase("HIT;x", false)]
+        [TestCase("HIT, MISS", true)]
+        [TestCase("HIT,STALE,SOFT-ERROR,CACHE-ONLY-MISS", true)]
+        [TestCase("", true)]
+        [TestCase("HIT,", false)]
+        [TestCase(",HIT", false)]
+        [TestCase("HIT,,STALE", false)]
+        [TestCase("HIT, ,STALE", false)]
+        [TestCase(",", false)]
+        [TestCase("HIT;STALE", false)]
+        [TestCase("\tHIT", false)]
+        [TestCase("HIT\r\n", false)]
         [TestCase("HIT\u0001", false)]
         public void cache_hit_value_should_be_a_single_value(string value, bool valid)
         {

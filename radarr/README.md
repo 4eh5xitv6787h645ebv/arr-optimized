@@ -6,7 +6,8 @@ same inputs, the same releases, rejections, custom formats and scores as stock. 
 `0002`–`0008` add an opt-in indexer rate-limit setting, smaller speed-ups and fixes for upstream
 bugs outside the decision path; `0009` adds the Settings > Optimize page; `0010` bounds the
 housekeeping wait, makes the ffprobe cache forget files the app replaces and hands out copies of
-cached release profiles. Where a fix changes normal operation or the media info that decisions later
+cached release profiles; `0011` adds comma-separated cache-hit values and opt-in cache-only
+searches during indexer cooldown. Where a fix changes normal operation or the media info that decisions later
 use, the entry says so. It is shipped as a drop-in `Radarr.Core.dll`, `Radarr.Api.V3.dll` and web UI
 (`bin/UI`) on top of the stock linuxserver image, pinned by digest; every other file is stock.
 
@@ -130,6 +131,14 @@ they could serve stale or wrong data.
     path gets the old file's modification time, so a new file of the same size could otherwise get
     the old file's media info.
   - The release-profile cache of `0003` hands out copies: same rows, same order, same filters.
+- `0011` **Cache-only searches during cooldown and multi-value cache hit header.** Extends
+  `ARR_INDEXER_CACHE_HIT_VALUE` (`cacheHitValue`) to accept a comma-separated list of values
+  (for example `HIT,STALE,SOFT-ERROR`) and adds opt-in `cacheOnlyDuringCooldown`
+  (`ARR_INDEXER_CACHE_ONLY_DURING_COOLDOWN`, default off). When enabled with a cache-hit header,
+  searches dispatch cooled-down indexers in an `AsyncLocal` cache-only scope sending
+  `X-Search-Cache-Only: 1` without touching cooldown/health status or `LastSearchTime` when all
+  indexers are blocked, skipping uncached `t=caps` fetches, and stopping if a proxy does not
+  confirm a cache-only/cache-hit response.
 
 ## Settings > Optimize (patch 0009)
 
@@ -144,7 +153,8 @@ cache exists only here, the custom-format cache sweep only in Sonarr).
 |---|---|---|---|---|
 | Indexer request spacing | `ARR_INDEXER_RATE_LIMIT_MS` | 2000 ms (stock) | page 0–10000, variable 0–86400000 | indexer types with their own limit (PassThePopcorn: 4000 ms) keep it; a saved value outside the page range falls back to the default |
 | Cache hit header | `ARR_INDEXER_CACHE_HIT_HEADER` | empty = off | header name (RFC 9110 token), up to 256 chars | see `0002` |
-| Cache hit value | `ARR_INDEXER_CACHE_HIT_VALUE` | `HIT` | no `,`, `;` or control characters, up to 256 chars | also applies with a header saved on the page |
+| Cache hit value | `ARR_INDEXER_CACHE_HIT_VALUE` | `HIT` | comma-separated list of non-empty values without `;` or control characters, up to 256 chars | also applies with a header saved on the page |
+| Cache-only during cooldown | `ARR_INDEXER_CACHE_ONLY_DURING_COOLDOWN` | `false` | `true`/`false` (also yes/no, 1/0, on/off) | requires a cache hit header; sends `X-Search-Cache-Only: 1` |
 | ffprobe time limit | `ARR_FFPROBE_TIMEOUT_MINUTES` | 15 min | 0–1440, 0 = no limit | 0 calls `FFProbe.Analyse`/`GetFrames` exactly as stock |
 | Grab spacing | `ARR_GRAB_SPACING_MS` | 2000 ms | 0–60000 | 2000 makes exactly the stock `WaitAndPulseAsync(host, 2 s)` call |
 | Custom-format cache entries | `ARR_CF_CACHE_CAPACITY` | 50000 | 0–1000000, 0 = off | off = the uncached evaluation |
@@ -286,6 +296,11 @@ is not listed on the page. The housekeeping maximum wait of `0010` is found by r
 (`HousekeepingCommand.MaxDeferral`); rename both together. `0010`'s `VideoFileInfoReader` gains three
 `IHandle<>` interfaces (additive); keep them on the class that owns `_probeCache`. Since the UI is
 rebuilt, it must always come from the same tag as the DLLs.
+
+`0011`: `ReleaseSearchService.Dispatch` keeps stock behavior when disabled; hooks
+`HttpIndexerBase` (`FetchReleases`, `FetchIndexerResponse`), `NewznabCapabilitiesProvider`,
+`IndexerCacheHitRateLimiter`, `IndexerRateLimitOptions`, and adds `CacheOnlyDuringCooldown`
+(`OptimizeTunables.CacheOnlyDuringCooldown`, `OptimizeCacheOnlyDuringCooldown`).
 
 `0001-radarr-core.patch` is 7 files, +472/−10 lines, most of it two new files. Risk per hunk:
 

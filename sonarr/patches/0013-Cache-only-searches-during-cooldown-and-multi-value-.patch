@@ -1,0 +1,531 @@
+diff --git a/frontend/src/Settings/Optimize/useOptimizeSettings.ts b/frontend/src/Settings/Optimize/useOptimizeSettings.ts
+index 65d01a4..0b9503a 100644
+--- a/frontend/src/Settings/Optimize/useOptimizeSettings.ts
++++ b/frontend/src/Settings/Optimize/useOptimizeSettings.ts
+@@ -51,6 +51,7 @@ export interface OptimizeSettingsModel {
+   indexerRateLimitMs: number | null;
+   cacheHitHeader: string | null;
+   cacheHitValue: string | null;
++  cacheOnlyDuringCooldown: boolean | null;
+   ffprobeTimeoutMinutes: number | null;
+   grabSpacingMs: number | null;
+   cfCacheCapacity: number | null;
+diff --git a/src/NzbDrone.Core/IndexerSearch/ReleaseSearchService.cs b/src/NzbDrone.Core/IndexerSearch/ReleaseSearchService.cs
+index 15ff71b..dd3b7db 100644
+--- a/src/NzbDrone.Core/IndexerSearch/ReleaseSearchService.cs
++++ b/src/NzbDrone.Core/IndexerSearch/ReleaseSearchService.cs
+@@ -550,25 +550,48 @@ private TSpec Get<TSpec>(Series series, SceneSeasonMapping mapping, bool monitor
+ 
+         private async Task<List<DownloadDecision>> Dispatch(Func<IIndexer, Task<IList<ReleaseInfo>>> searchAction, SearchCriteriaBase criteriaBase)
+         {
+-            var indexers = criteriaBase.InteractiveSearch ?
++            var activeIndexers = criteriaBase.InteractiveSearch ?
+                 _indexerFactory.InteractiveSearchEnabled() :
+                 _indexerFactory.AutomaticSearchEnabled();
+ 
+-            // Filter indexers to untagged indexers and indexers with intersecting tags
+-            indexers = indexers.Where(i => i.Definition.Tags.Empty() || i.Definition.Tags.Intersect(criteriaBase.Series.Tags).Any()).ToList();
++            // Include untagged indexers and those with a tag matching the series.
++            bool MatchesTags(IIndexer indexer) => indexer.Definition.Tags.Empty() || indexer.Definition.Tags.Intersect(criteriaBase.Series.Tags).Any();
+ 
+-            _logger.ProgressInfo("Searching indexers for {0}. {1} active indexers", criteriaBase, indexers.Count);
++            activeIndexers = activeIndexers.Where(MatchesTags).ToList();
+ 
+-            var tasks = indexers.Select(indexer => DispatchIndexer(searchAction, indexer, criteriaBase));
++            _logger.ProgressInfo("Searching indexers for {0}. {1} active indexers", criteriaBase, activeIndexers.Count);
++
++            var tasks = activeIndexers.Select(indexer => DispatchIndexer(searchAction, indexer, criteriaBase, false));
++            var blockedCount = 0;
++
++            if (IndexerRateLimitOptions.Current.UsesCacheOnlyDuringCooldown)
++            {
++                var allIndexers = criteriaBase.InteractiveSearch ?
++                    _indexerFactory.InteractiveSearchEnabled(false) :
++                    _indexerFactory.AutomaticSearchEnabled(false);
++                var activeIds = activeIndexers.Select(indexer => indexer.Definition.Id).ToHashSet();
++                var blockedIndexers = allIndexers.Where(MatchesTags)
++                    .Where(indexer => !activeIds.Contains(indexer.Definition.Id))
++                    .DistinctBy(indexer => indexer.Definition.Id)
++                    .ToList();
++
++                blockedCount = blockedIndexers.Count;
++                if (blockedCount > 0)
++                {
++                    _logger.Debug("Including {0} cooled-down indexer(s) in cache-only mode for {1}", blockedCount, criteriaBase);
++                }
++
++                tasks = tasks.Concat(blockedIndexers.Select(indexer => DispatchIndexer(searchAction, indexer, criteriaBase, true)));
++            }
+ 
+             var batch = await Task.WhenAll(tasks);
+ 
+             var reports = batch.SelectMany(x => x).ToList();
+ 
+-            _logger.ProgressDebug("Total of {0} reports were found for {1} from {2} indexers", reports.Count, criteriaBase, indexers.Count);
++            _logger.ProgressDebug("Total of {0} reports were found for {1} from {2} indexers", reports.Count, criteriaBase, activeIndexers.Count + blockedCount);
+ 
+-            // Update the last search time for all episodes if at least 1 indexer was searched.
+-            if (indexers.Any())
++            // Cache-only searches leave the last search time unchanged when every indexer is blocked.
++            if (activeIndexers.Any())
+             {
+                 var lastSearchTime = DateTime.UtcNow;
+                 _logger.Debug("Setting last search time to: {0}", lastSearchTime);
+@@ -580,10 +603,11 @@ private async Task<List<DownloadDecision>> Dispatch(Func<IIndexer, Task<IList<Re
+             return _makeDownloadDecision.GetSearchDecision(reports, criteriaBase).ToList();
+         }
+ 
+-        private async Task<IList<ReleaseInfo>> DispatchIndexer(Func<IIndexer, Task<IList<ReleaseInfo>>> searchAction, IIndexer indexer, SearchCriteriaBase criteriaBase)
++        private async Task<IList<ReleaseInfo>> DispatchIndexer(Func<IIndexer, Task<IList<ReleaseInfo>>> searchAction, IIndexer indexer, SearchCriteriaBase criteriaBase, bool cacheOnly)
+         {
+             try
+             {
++                using var cacheOnlyScope = cacheOnly ? IndexerCacheOnlyContext.Enter() : null;
+                 return await searchAction(indexer);
+             }
+             catch (Exception ex)
+diff --git a/src/NzbDrone.Core/Indexers/Exceptions/IndexerCacheOnlyUnsupportedException.cs b/src/NzbDrone.Core/Indexers/Exceptions/IndexerCacheOnlyUnsupportedException.cs
+new file mode 100644
+index 0000000..4660b7a
+--- /dev/null
++++ b/src/NzbDrone.Core/Indexers/Exceptions/IndexerCacheOnlyUnsupportedException.cs
+@@ -0,0 +1,8 @@
++using System;
++
++namespace NzbDrone.Core.Indexers.Exceptions
++{
++    internal class IndexerCacheOnlyUnsupportedException : Exception
++    {
++    }
++}
+diff --git a/src/NzbDrone.Core/Indexers/HttpIndexerBase.cs b/src/NzbDrone.Core/Indexers/HttpIndexerBase.cs
+index 7b750a5..d519a26 100644
+--- a/src/NzbDrone.Core/Indexers/HttpIndexerBase.cs
++++ b/src/NzbDrone.Core/Indexers/HttpIndexerBase.cs
+@@ -3,6 +3,7 @@
+ using System.Linq;
+ using System.Net;
+ using System.Net.Http;
++using System.Threading;
+ using System.Threading.Tasks;
+ using FluentValidation.Results;
+ using NLog;
+@@ -131,6 +132,7 @@ protected virtual async Task<IList<ReleaseInfo>> FetchReleases(Func<IIndexerRequ
+             var releases = new List<ReleaseInfo>();
+             var url = string.Empty;
+             var minimumBackoff = TimeSpan.FromHours(1);
++            var cacheOnly = !isRecent && IndexerCacheOnlyContext.IsActive;
+ 
+             try
+             {
+@@ -219,7 +221,18 @@ protected virtual async Task<IList<ReleaseInfo>> FetchReleases(Func<IIndexerRequ
+                     _indexerStatusService.UpdateRssSyncStatus(Definition.Id, lastReleaseInfo);
+                 }
+ 
+-                _indexerStatusService.RecordSuccess(Definition.Id);
++                if (!cacheOnly)
++                {
++                    _indexerStatusService.RecordSuccess(Definition.Id);
++                }
++            }
++            catch (IndexerCacheOnlyUnsupportedException) when (cacheOnly)
++            {
++                return CleanupReleases(releases);
++            }
++            catch (Exception ex) when (cacheOnly)
++            {
++                _logger.Debug(ex, "Cache-only search failed for {0} at {1}", this, url);
+             }
+             catch (WebException webException)
+             {
+@@ -357,8 +370,24 @@ protected virtual async Task<IndexerResponse> FetchIndexerResponse(IndexerReques
+ 
+             request.HttpRequest.RateLimitKey = Definition.Id.ToString();
+ 
++            var cacheOnly = IndexerCacheOnlyContext.IsActive;
++            var options = IndexerRateLimitOptions.Current;
++
++            if (cacheOnly)
++            {
++                request.HttpRequest.Headers.Set(IndexerRateLimitOptions.CacheOnlyRequestHeader, IndexerRateLimitOptions.CacheOnlyRequestValue);
++                Interlocked.Increment(ref IndexerCacheOnlyContext.Queries);
++            }
++
+             var response = await IndexerCacheHitRateLimiter.ExecuteAsync(_httpClient, request.HttpRequest);
+ 
++            if (cacheOnly && !response.HasHttpError && options.RefundsCacheHits &&
++                !IndexerCacheHitRateLimiter.IsCacheHit(response, options))
++            {
++                _logger.Warn("Stopping cache-only search for {0}: response did not confirm a cache-only or cache-hit {1} value.", this, options.CacheHitHeader);
++                throw new IndexerCacheOnlyUnsupportedException();
++            }
++
+             return new IndexerResponse(request, response);
+         }
+ 
+diff --git a/src/NzbDrone.Core/Indexers/IndexerCacheHitRateLimiter.cs b/src/NzbDrone.Core/Indexers/IndexerCacheHitRateLimiter.cs
+index 3db5abd..8f00a57 100644
+--- a/src/NzbDrone.Core/Indexers/IndexerCacheHitRateLimiter.cs
++++ b/src/NzbDrone.Core/Indexers/IndexerCacheHitRateLimiter.cs
+@@ -1,6 +1,7 @@
+ using System;
+ using System.Collections.Concurrent;
+ using System.Collections.Generic;
++using System.Linq;
+ using System.Runtime.CompilerServices;
+ using System.Threading;
+ using System.Threading.Tasks;
+@@ -30,6 +31,7 @@ public class IndexerCacheHitRateLimiter : IHttpRequestInterceptor
+     {
+         // Requests paced here, so redirect hops can be handed back to HttpClient's own pacing (PreRequest).
+         private static readonly ConditionalWeakTable<HttpRequest, RequestState> PacedRequests = new ConditionalWeakTable<HttpRequest, RequestState>();
++        private static readonly char[] HeaderValueSeparators = { ',', ';' };
+         private static IndexerCacheHitRateLimiter _shared;
+ 
+         // Counters since start-up for the Optimize page (Interlocked only, no locks).
+@@ -103,37 +105,29 @@ internal static bool IsCacheHit(HttpResponse response, IndexerRateLimitOptions o
+                 return false;
+             }
+ 
+-            var values = response.Headers.GetValues(options.CacheHitHeader);
++            var tokens = ReadCacheHitTokens(response, options).ToArray();
+ 
+-            if (values == null || values.Length == 0)
++            if (tokens.Length == 0)
+             {
+                 return false;
+             }
+ 
+-            // Every value of the header must say hit ("HIT", or "HIT, HIT" when repeated); anything else is not a hit.
+-            var tokens = 0;
+-
+-            foreach (var value in values)
++            if (IndexerCacheOnlyContext.IsActive && options.UsesCacheOnlyDuringCooldown &&
++                response.Headers.GetValues(IndexerRateLimitOptions.CacheOnlyRequestHeader)?.Any(value =>
++                    string.Equals(value?.Trim(), IndexerRateLimitOptions.CacheOnlyRequestValue, StringComparison.OrdinalIgnoreCase)) == true)
+             {
+-                foreach (var token in value.Split(',', ';'))
+-                {
+-                    var trimmed = token.Trim();
+-
+-                    if (trimmed.Length == 0)
+-                    {
+-                        continue;
+-                    }
++                return true;
++            }
+ 
+-                    if (!trimmed.Equals(options.CacheHitValue, StringComparison.OrdinalIgnoreCase))
+-                    {
+-                        return false;
+-                    }
++            return tokens.All(options.CacheHitValues.Contains);
++        }
+ 
+-                    tokens++;
+-                }
+-            }
++        internal static IEnumerable<string> ReadCacheHitTokens(HttpResponse response, IndexerRateLimitOptions options)
++        {
++            var values = response.Headers?.GetValues(options.CacheHitHeader) ?? Array.Empty<string>();
+ 
+-            return tokens > 0;
++            return values.Where(value => value != null)
++                .SelectMany(value => value.Split(HeaderValueSeparators, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+         }
+ 
+         // Same arithmetic as RateLimitService.GetDelay for a key with a sub key, on the same store; additionally
+diff --git a/src/NzbDrone.Core/Indexers/IndexerCacheOnlyContext.cs b/src/NzbDrone.Core/Indexers/IndexerCacheOnlyContext.cs
+new file mode 100644
+index 0000000..ada3518
+--- /dev/null
++++ b/src/NzbDrone.Core/Indexers/IndexerCacheOnlyContext.cs
+@@ -0,0 +1,29 @@
++using System;
++using System.Threading;
++
++namespace NzbDrone.Core.Indexers
++{
++    internal static class IndexerCacheOnlyContext
++    {
++        private static readonly AsyncLocal<bool> Active = new AsyncLocal<bool>();
++
++        internal static long Queries;
++
++        public static bool IsActive => Active.Value;
++
++        public static IDisposable Enter()
++        {
++            var scope = new Scope(Active.Value);
++            Active.Value = true;
++            return scope;
++        }
++
++        private sealed class Scope(bool previous) : IDisposable
++        {
++            public void Dispose()
++            {
++                Active.Value = previous;
++            }
++        }
++    }
++}
+diff --git a/src/NzbDrone.Core/Indexers/IndexerRateLimitOptions.cs b/src/NzbDrone.Core/Indexers/IndexerRateLimitOptions.cs
+index 9fc99b7..74bc9cc 100644
+--- a/src/NzbDrone.Core/Indexers/IndexerRateLimitOptions.cs
++++ b/src/NzbDrone.Core/Indexers/IndexerRateLimitOptions.cs
+@@ -1,5 +1,7 @@
+ using System;
+ using System.Collections.Concurrent;
++using System.Collections.Frozen;
++using System.Collections.Generic;
+ using System.Runtime.CompilerServices;
+ using System.Threading;
+ using System.Threading.Tasks;
+@@ -17,6 +19,9 @@ public class IndexerRateLimitOptions
+         public const string RateLimitVariable = "ARR_INDEXER_RATE_LIMIT_MS";
+         public const string CacheHitHeaderVariable = "ARR_INDEXER_CACHE_HIT_HEADER";
+         public const string CacheHitValueVariable = "ARR_INDEXER_CACHE_HIT_VALUE";
++        public const string CacheOnlyDuringCooldownVariable = "ARR_INDEXER_CACHE_ONLY_DURING_COOLDOWN";
++        public const string CacheOnlyRequestHeader = "X-Search-Cache-Only";
++        public const string CacheOnlyRequestValue = "1";
+         public const string DefaultCacheHitValue = "HIT";
+ 
+         public static readonly TimeSpan StockRateLimit = TimeSpan.FromSeconds(2);
+@@ -36,10 +41,17 @@ public IndexerRateLimitOptions(TimeSpan baseRateLimit, string cacheHitHeader, st
+         }
+ 
+         public IndexerRateLimitOptions(TimeSpan baseRateLimit, string cacheHitHeader, string cacheHitValue, TimeSpan grabSpacing)
++            : this(baseRateLimit, cacheHitHeader, cacheHitValue, grabSpacing, false)
++        {
++        }
++
++        public IndexerRateLimitOptions(TimeSpan baseRateLimit, string cacheHitHeader, string cacheHitValue, TimeSpan grabSpacing, bool cacheOnlyDuringCooldown = false)
+         {
+             BaseRateLimit = baseRateLimit;
+             CacheHitHeader = string.IsNullOrWhiteSpace(cacheHitHeader) ? null : cacheHitHeader.Trim();
+             CacheHitValue = string.IsNullOrWhiteSpace(cacheHitValue) ? DefaultCacheHitValue : cacheHitValue.Trim();
++            CacheHitValues = CacheHitValue.Split(',', StringSplitOptions.TrimEntries).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
++            CacheOnlyDuringCooldown = cacheOnlyDuringCooldown;
+             GrabSpacing = grabSpacing < TimeSpan.Zero ? TimeSpan.Zero : grabSpacing;
+         }
+ 
+@@ -49,15 +61,19 @@ public IndexerRateLimitOptions(TimeSpan baseRateLimit, string cacheHitHeader, st
+         // Response header that marks an answer served from a cache in front of the indexer; null when off.
+         public string CacheHitHeader { get; }
+ 
+-        // Header value that means "cache hit" (compared case-insensitively).
++        // Header values that mean "cache hit" (compared case-insensitively).
+         public string CacheHitValue { get; }
++        public IReadOnlySet<string> CacheHitValues { get; }
++        public bool CacheOnlyDuringCooldown { get; }
+ 
+         // Minimum time between two grabs from one download host (stock 2 s).
+         public TimeSpan GrabSpacing { get; }
+ 
+         public bool RefundsCacheHits => CacheHitHeader != null;
+ 
+-        public bool IsStock => BaseRateLimit == StockRateLimit && GrabSpacing == GrabRateLimit && !RefundsCacheHits;
++        public bool UsesCacheOnlyDuringCooldown => CacheOnlyDuringCooldown && RefundsCacheHits;
++
++        public bool IsStock => BaseRateLimit == StockRateLimit && GrabSpacing == GrabRateLimit && !RefundsCacheHits && !CacheOnlyDuringCooldown;
+ 
+         // The options in effect: part of OptimizeSettings.Current, so a change saved on the Optimize page applies to the
+         // next request. Setting null makes the next read resolve the environment again (used by tests).
+diff --git a/src/NzbDrone.Core/Indexers/Newznab/NewznabCapabilitiesProvider.cs b/src/NzbDrone.Core/Indexers/Newznab/NewznabCapabilitiesProvider.cs
+index d84bd49..b4e5119 100644
+--- a/src/NzbDrone.Core/Indexers/Newznab/NewznabCapabilitiesProvider.cs
++++ b/src/NzbDrone.Core/Indexers/Newznab/NewznabCapabilitiesProvider.cs
+@@ -32,6 +32,12 @@ public NewznabCapabilitiesProvider(ICacheManager cacheManager, IHttpClient httpC
+         public NewznabCapabilities GetCapabilities(NewznabSettings indexerSettings)
+         {
+             var key = indexerSettings.ToJson();
++
++            if (IndexerCacheOnlyContext.IsActive)
++            {
++                return _capabilitiesCache.Find(key) ?? throw new IndexerCacheOnlyUnsupportedException();
++            }
++
+             var capabilities = _capabilitiesCache.Get(key, () => FetchCapabilities(indexerSettings), TimeSpan.FromDays(7));
+ 
+             return capabilities;
+diff --git a/src/NzbDrone.Core/Optimization/OptimizeSettingDefinition.cs b/src/NzbDrone.Core/Optimization/OptimizeSettingDefinition.cs
+index e02a489..43d3ad8 100644
+--- a/src/NzbDrone.Core/Optimization/OptimizeSettingDefinition.cs
++++ b/src/NzbDrone.Core/Optimization/OptimizeSettingDefinition.cs
+@@ -108,13 +108,15 @@ public bool TryParse(string text, bool fromEnvironment, out object value, out st
+ 
+                 default:
+                 {
+-                    if (trimmed.Length > 256)
++                    var textToValidate = ValidateUntrimmedText ? text ?? string.Empty : trimmed;
++
++                    if (textToValidate.Length > 256)
+                     {
+                         error = "Must be at most 256 characters";
+                         return false;
+                     }
+ 
+-                    var problem = TextValidator?.Invoke(trimmed);
++                    var problem = TextValidator?.Invoke(textToValidate);
+ 
+                     if (problem != null)
+                     {
+@@ -128,6 +130,10 @@ public bool TryParse(string text, bool fromEnvironment, out object value, out st
+             }
+         }
+ 
++        internal bool ValidateUntrimmedText { get; set; }
++
++        internal bool IsUnset(string text) => ValidateUntrimmedText ? string.IsNullOrEmpty(text) : string.IsNullOrWhiteSpace(text);
++
+         // Extra check of a Text value; returns an error message or null.
+         internal Func<string, string> TextValidator { get; set; }
+ 
+@@ -168,9 +174,10 @@ internal static bool IsHeaderName(string name)
+             return name.Length > 0;
+         }
+ 
+-        internal static bool IsHeaderValueToken(string value)
++        internal static bool IsHeaderValueList(string value)
+         {
+-            return value.IndexOfAny(new[] { ',', ';' }) < 0 && !value.Any(char.IsControl);
++            return !value.Contains(';') && !value.Any(char.IsControl) &&
++                   value.Split(',').All(token => !string.IsNullOrWhiteSpace(token));
+         }
+     }
+ }
+diff --git a/src/NzbDrone.Core/Optimization/OptimizeSettingDefinitions.cs b/src/NzbDrone.Core/Optimization/OptimizeSettingDefinitions.cs
+index 7e0f698..235f2d8 100644
+--- a/src/NzbDrone.Core/Optimization/OptimizeSettingDefinitions.cs
++++ b/src/NzbDrone.Core/Optimization/OptimizeSettingDefinitions.cs
+@@ -85,11 +85,28 @@ private static List<OptimizeSettingDefinition> Build()
+                     Type = OptimizeValueType.Text,
+                     DefaultValue = IndexerRateLimitOptions.DefaultCacheHitValue,
+                     EnvironmentVariable = IndexerRateLimitOptions.CacheHitValueVariable,
+-                    Description = "The header value that means the answer came from a cache (compared without regard to case). Example: HIT. Only used when a cache hit header is set.",
+-                    TextValidator = v => OptimizeSettingDefinition.IsHeaderValueToken(v) ? null : "Must be a single value without ',' or ';'",
++                    Description = "One cache hit value or a comma-separated list, matched without regard to case. For example: HIT, STALE. Only used when a cache hit header is set.",
++                    ValidateUntrimmedText = true,
++                    TextValidator = v => OptimizeSettingDefinition.IsHeaderValueList(v) ? null : "Enter one value or a comma-separated list of non-empty values without semicolons or control characters",
+                     Constants = { "IndexerRateLimitOptions.DefaultCacheHitValue", "IndexerRateLimitOptions.CacheHitValueVariable" }
+                 },
+                 new OptimizeSettingDefinition
++                {
++                    Name = "CacheOnlyDuringCooldown",
++                    Label = "Cache-only during cooldown",
++                    Section = SectionIndexers,
++                    Type = OptimizeValueType.Boolean,
++                    DefaultValue = false,
++                    EnvironmentVariable = IndexerRateLimitOptions.CacheOnlyDuringCooldownVariable,
++                    Description = $"Sends {IndexerRateLimitOptions.CacheOnlyRequestHeader}: {IndexerRateLimitOptions.CacheOnlyRequestValue} to cooled-down indexers during searches. Requires a cache hit header. Cache-only searches never clear or extend cooldown. Off uses stock behavior.",
++                    Constants =
++                    {
++                        "IndexerRateLimitOptions.CacheOnlyDuringCooldownVariable",
++                        "IndexerRateLimitOptions.CacheOnlyRequestHeader",
++                        "IndexerRateLimitOptions.CacheOnlyRequestValue"
++                    }
++                },
++                new OptimizeSettingDefinition
+                 {
+                     Name = "FfprobeTimeoutMinutes",
+                     Label = "ffprobe timeout",
+diff --git a/src/NzbDrone.Core/Optimization/OptimizeSettings.cs b/src/NzbDrone.Core/Optimization/OptimizeSettings.cs
+index 995d7a7..68c1f9b 100644
+--- a/src/NzbDrone.Core/Optimization/OptimizeSettings.cs
++++ b/src/NzbDrone.Core/Optimization/OptimizeSettings.cs
+@@ -59,6 +59,7 @@ private OptimizeSettings()
+         public int IndexerRateLimitMs { get; private set; }
+         public string CacheHitHeader { get; private set; }
+         public string CacheHitValue { get; private set; }
++        public bool CacheOnlyDuringCooldown { get; private set; }
+         public int FfprobeTimeoutMinutes { get; private set; }
+         public int GrabSpacingMs { get; private set; }
+         public int CfCacheCapacity { get; private set; }
+@@ -144,7 +145,7 @@ public static OptimizeSettings Resolve(Func<string, string> getEnvironment, Func
+ 
+                 var savedText = getSaved(definition.Name);
+ 
+-                if (!string.IsNullOrWhiteSpace(savedText))
++                if (!definition.IsUnset(savedText))
+                 {
+                     if (definition.TryParse(savedText, false, out var saved, out var savedError))
+                     {
+@@ -161,7 +162,7 @@ public static OptimizeSettings Resolve(Func<string, string> getEnvironment, Func
+ 
+                 var environmentText = definition.EnvironmentVariable == null ? null : getEnvironment(definition.EnvironmentVariable);
+ 
+-                if (!string.IsNullOrWhiteSpace(environmentText))
++                if (!definition.IsUnset(environmentText))
+                 {
+                     result.EnvironmentText = environmentText;
+ 
+@@ -235,7 +236,7 @@ internal OptimizeSettings With(IDictionary<string, object> values)
+ 
+         private void Derive()
+         {
+-            RateLimit = new IndexerRateLimitOptions(TimeSpan.FromMilliseconds(IndexerRateLimitMs), CacheHitHeader, CacheHitValue, TimeSpan.FromMilliseconds(GrabSpacingMs));
++            RateLimit = new IndexerRateLimitOptions(TimeSpan.FromMilliseconds(IndexerRateLimitMs), CacheHitHeader, CacheHitValue, TimeSpan.FromMilliseconds(GrabSpacingMs), CacheOnlyDuringCooldown);
+             FfprobeTimeout = TimeSpan.FromMinutes(FfprobeTimeoutMinutes);
+             CfCacheLifetimeMs = CfCacheLifetimeMinutes * 60L * 1000;
+             CfCacheSweepMs = CfCacheSweepSeconds * 1000L;
+diff --git a/src/NzbDrone.Core/Optimization/OptimizeSettingsService.cs b/src/NzbDrone.Core/Optimization/OptimizeSettingsService.cs
+index 557008e..569e868 100644
+--- a/src/NzbDrone.Core/Optimization/OptimizeSettingsService.cs
++++ b/src/NzbDrone.Core/Optimization/OptimizeSettingsService.cs
+@@ -126,9 +126,9 @@ public List<OptimizeValidationFailure> Validate(IDictionary<string, object> valu
+                     continue;
+                 }
+ 
+-                var text = ToStoredText(definition, value);
++                var text = OptimizeSettingDefinition.Format(value);
+ 
+-                if (text.Length > 0 && !definition.TryParse(text, false, out _, out var error))
++                if (!definition.IsUnset(text) && !definition.TryParse(text, false, out _, out var error))
+                 {
+                     failures.Add(new OptimizeValidationFailure(definition.Name, error));
+                 }
+@@ -292,6 +292,9 @@ public OptimizeStatus GetStatus()
+                 !rateLimitDefault, $"{settings.IndexerRateLimitMs} ms" + (rateLimitDefault ? " (stock)" : string.Empty));
+             Add(status, "Cache hit refund", "A response marked as a cache hit releases its rate-limit slot.",
+                 !string.IsNullOrEmpty(settings.CacheHitHeader), string.IsNullOrEmpty(settings.CacheHitHeader) ? "off (stock)" : $"{settings.CacheHitHeader}: {settings.CacheHitValue}");
++            Add(status, "Cache-only during cooldown", "Searches cooled-down indexers through their cache without changing cooldown.",
++                settings.RateLimit.UsesCacheOnlyDuringCooldown,
++                settings.RateLimit.UsesCacheOnlyDuringCooldown ? "on" : settings.CacheOnlyDuringCooldown ? "requires a cache hit header" : "off (stock)");
+             Add(status, "Grab spacing", "Minimum time between grabs from one host.",
+                 settings.GrabSpacingMs != (int)IndexerRateLimitOptions.GrabRateLimit.TotalMilliseconds, $"{settings.GrabSpacingMs} ms");
+             Add(status, "ffprobe result cache", "An unchanged file is not probed again.",
+@@ -326,6 +329,8 @@ public OptimizeStatus GetStatus()
+             Counter(status, "rateLimitRefunds", "Refunds", "Indexer rate limit", Interlocked.Read(ref IndexerCacheHitRateLimiter.RefundCount), null, "Rate-limit slots released by a cache hit.");
+             Counter(status, "rateLimitRefundedMs", "Wait released", "Indexer rate limit", Interlocked.Read(ref IndexerCacheHitRateLimiter.RefundedTicksTotal) / TimeSpan.TicksPerMillisecond, "ms", "Upper bound of the wait saved by refunds.");
+ 
++            Counter(status, "cacheOnlyCooldownQueries", "Cache-only queries", "Indexer rate limit", Interlocked.Read(ref IndexerCacheOnlyContext.Queries), null, "HTTP search requests sent in cache-only mode during cooldown.");
++
+             return status;
+         }
+ 
+diff --git a/src/Sonarr.Api.V3/Config/OptimizeConfigResource.cs b/src/Sonarr.Api.V3/Config/OptimizeConfigResource.cs
+index 3dbf31a..ad243a0 100644
+--- a/src/Sonarr.Api.V3/Config/OptimizeConfigResource.cs
++++ b/src/Sonarr.Api.V3/Config/OptimizeConfigResource.cs
+@@ -21,6 +21,7 @@ public class OptimizeConfigResource : RestResource
+         private int? _indexerRateLimitMs;
+         private string _cacheHitHeader;
+         private string _cacheHitValue;
++        private bool? _cacheOnlyDuringCooldown;
+         private int? _ffprobeTimeoutMinutes;
+         private int? _grabSpacingMs;
+         private int? _cfCacheCapacity;
+@@ -55,6 +56,12 @@ public string CacheHitValue
+             set => Set(ref _cacheHitValue, value);
+         }
+ 
++        public bool? CacheOnlyDuringCooldown
++        {
++            get => _cacheOnlyDuringCooldown;
++            set => Set(ref _cacheOnlyDuringCooldown, value);
++        }
++
+         public int? FfprobeTimeoutMinutes
+         {
+             get => _ffprobeTimeoutMinutes;

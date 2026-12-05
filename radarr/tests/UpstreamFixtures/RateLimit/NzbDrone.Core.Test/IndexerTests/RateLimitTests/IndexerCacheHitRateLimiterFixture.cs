@@ -462,6 +462,35 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
             IndexerCacheHitRateLimiter.IsCacheHit(ResponseWith(header, value), _hitOptions).Should().Be(expected);
         }
 
+        [TestCase("hit, STALE; soft-error", true)]
+        [TestCase("HIT, MISS", false)]
+        [TestCase(" ; , ", false)]
+        public void every_response_token_must_match_the_allowlist(string value, bool expected)
+        {
+            var options = new IndexerRateLimitOptions(Interval, "X-Search-Cache", "HIT,STALE,SOFT-ERROR");
+
+            IndexerCacheHitRateLimiter.IsCacheHit(ResponseWith("X-Search-Cache", value), options).Should().Be(expected);
+        }
+
+        [TestCase(true, true, "1", "CACHE-ONLY-MISS", HttpStatusCode.OK, true)]
+        [TestCase(false, true, "1", "CACHE-ONLY-MISS", HttpStatusCode.OK, false)]
+        [TestCase(true, false, "1", "CACHE-ONLY-MISS", HttpStatusCode.OK, false)]
+        [TestCase(true, true, null, "CACHE-ONLY-MISS", HttpStatusCode.OK, false)]
+        [TestCase(true, true, "0", "CACHE-ONLY-MISS", HttpStatusCode.OK, false)]
+        [TestCase(true, true, "1", " ", HttpStatusCode.OK, false)]
+        [TestCase(true, true, "1", "CACHE-ONLY-MISS", HttpStatusCode.ServiceUnavailable, false)]
+        public void cache_only_refund_requires_success_context_opt_in_and_both_headers(
+            bool inContext, bool enabled, string marker, string value, HttpStatusCode status, bool expected)
+        {
+            var options = new IndexerRateLimitOptions(Interval, "X-Search-Cache", "HIT", Interval, enabled);
+            var response = ResponseWith("X-Search-Cache", value, status);
+            response.Headers.Set("x-search-cache-only", marker);
+
+            using var scope = inContext ? IndexerCacheOnlyContext.Enter() : null;
+
+            IndexerCacheHitRateLimiter.IsCacheHit(response, options).Should().Be(expected);
+        }
+
         [Test]
         public void should_not_treat_error_response_as_hit()
         {

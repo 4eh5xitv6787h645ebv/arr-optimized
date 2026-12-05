@@ -46,6 +46,7 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
             options.BaseRateLimit.Ticks.Should().Be(20_000_000);
             options.RefundsCacheHits.Should().BeFalse();
             options.CacheHitHeader.Should().BeNull();
+            options.CacheOnlyDuringCooldown.Should().BeFalse();
             options.IsStock.Should().BeTrue();
         }
 
@@ -133,8 +134,41 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
             ExceptionVerification.ExpectedWarns(1);
         }
 
-        [TestCase("HIT, MISS")]
-        [TestCase("a;b")]
+        [Test]
+        public void should_parse_and_preserve_a_case_insensitive_list_of_cache_values()
+        {
+            _variables[IndexerRateLimitOptions.CacheHitHeaderVariable] = "X-Search-Cache";
+            _variables[IndexerRateLimitOptions.CacheHitValueVariable] = " HIT, Stale, SOFT-ERROR,CACHE-ONLY-MISS,hit ";
+
+            var options = Parse();
+
+            options.CacheHitValue.Should().Be("HIT, Stale, SOFT-ERROR,CACHE-ONLY-MISS,hit");
+            options.CacheHitValues.Should().BeEquivalentTo("HIT", "Stale", "SOFT-ERROR", "CACHE-ONLY-MISS");
+            options.CacheHitValues.Contains("sTaLe").Should().BeTrue();
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void env_cache_only_should_require_a_cache_hit_header(bool hasHeader)
+        {
+            _variables[IndexerRateLimitOptions.CacheOnlyDuringCooldownVariable] = "true";
+            _variables[IndexerRateLimitOptions.CacheHitHeaderVariable] = hasHeader ? "X-Search-Cache" : null;
+
+            var options = Parse();
+
+            options.CacheOnlyDuringCooldown.Should().BeTrue();
+            options.UsesCacheOnlyDuringCooldown.Should().Be(hasHeader);
+            options.IsStock.Should().BeFalse();
+        }
+
+        [TestCase("HIT,")]
+        [TestCase(",HIT")]
+        [TestCase("HIT,,STALE")]
+        [TestCase("HIT, ,STALE")]
+        [TestCase(",")]
+        [TestCase("HIT;STALE")]
+        [TestCase("HIT\t")]
+        [TestCase("   ")]
         public void invalid_hit_value_should_warn_and_use_default(string value)
         {
             _variables[IndexerRateLimitOptions.CacheHitHeaderVariable] = "X-Search-Cache";

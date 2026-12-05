@@ -165,6 +165,34 @@ namespace NzbDrone.Api.Test.v3.Config
         }
 
         [Test]
+        public void cache_only_should_round_trip_and_reset_via_json()
+        {
+            var defaults = _controller.GetConfig();
+            defaults.CacheOnlyDuringCooldown.Should().BeFalse();
+            var info = defaults.Settings.Single(s => s.Name == "CacheOnlyDuringCooldown");
+            info.Advanced.Should().BeFalse();
+            info.Source.Should().Be("default");
+            info.Section.Should().Be(OptimizeSettingDefinitions.SectionIndexers);
+            _controller.GetStatus().Optimizations.Single(s => s.Name == "Cache-only during cooldown").Active.Should().BeFalse();
+
+            var enable = STJson.Deserialize<OptimizeConfigResource>("{\"id\":1,\"cacheOnlyDuringCooldown\":true,\"cacheHitValue\":\"HIT,STALE\"}");
+            _controller.Validate(enable).Should().BeEmpty();
+            _controller.SaveConfig(enable);
+            _controller.GetConfig().CacheOnlyDuringCooldown.Should().BeTrue();
+            _controller.GetConfig().CacheHitValue.Should().Be("HIT,STALE");
+            _controller.GetStatus().Optimizations.Single(s => s.Name == "Cache-only during cooldown").Active.Should().BeFalse();
+
+            _controller.SaveConfig(STJson.Deserialize<OptimizeConfigResource>("{\"id\":1,\"cacheHitHeader\":\"X-Search-Cache\"}"));
+            _controller.GetConfig().CacheOnlyDuringCooldown.Should().BeTrue();
+            _controller.GetStatus().Optimizations.Single(s => s.Name == "Cache-only during cooldown").Active.Should().BeTrue();
+            _controller.GetStatus().Counters.Should().Contain(c => c.Name == "cacheOnlyCooldownQueries");
+
+            _controller.SaveConfig(STJson.Deserialize<OptimizeConfigResource>("{\"id\":1,\"cacheOnlyDuringCooldown\":null}"));
+            _controller.GetConfig().CacheOnlyDuringCooldown.Should().BeFalse();
+            IndexerRateLimitOptions.Current.UsesCacheOnlyDuringCooldown.Should().BeFalse();
+        }
+
+        [Test]
         public void invalid_values_should_fail_validation_per_field()
         {
             var resource = _controller.GetConfig();

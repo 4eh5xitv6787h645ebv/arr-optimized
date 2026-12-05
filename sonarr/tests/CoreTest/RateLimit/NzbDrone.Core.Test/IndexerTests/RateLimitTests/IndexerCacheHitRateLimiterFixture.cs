@@ -474,6 +474,42 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
             IndexerCacheHitRateLimiter.IsCacheHit(ResponseWith("X-Search-Cache", "HIT"), IndexerRateLimitOptions.Stock).Should().BeFalse();
         }
 
+        [TestCase("hit; STALE", true)]
+        [TestCase("STALE,HIT", true)]
+        [TestCase(" , ; ", true)]
+        [TestCase("HIT, MISS", false)]
+        [TestCase("STALE; SOFT-ERROR", false)]
+        public void every_nonempty_response_token_must_be_configured(string secondValue, bool matches)
+        {
+            var options = new IndexerRateLimitOptions(Interval, "X-Search-Cache", "HIT, STALE");
+            var response = ResponseWith("x-search-cache", " hit ");
+            response.Headers.Add("X-Search-Cache", secondValue);
+
+            IndexerCacheHitRateLimiter.IsCacheHit(response, options).Should().Be(matches);
+        }
+
+        [TestCase("CACHE-ONLY-MISS", "1", true, HttpStatusCode.OK, true)]
+        [TestCase("STALE", "1", true, HttpStatusCode.OK, true)]
+        [TestCase("CACHE-ONLY-MISS", null, true, HttpStatusCode.OK, false)]
+        [TestCase("CACHE-ONLY-MISS", "0", true, HttpStatusCode.OK, false)]
+        [TestCase("CACHE-ONLY-MISS", "1", false, HttpStatusCode.OK, false)]
+        [TestCase(null, "1", true, HttpStatusCode.OK, false)]
+        [TestCase(" ", "1", true, HttpStatusCode.OK, false)]
+        [TestCase("CACHE-ONLY-MISS", "1", true, HttpStatusCode.ServiceUnavailable, false)]
+        public void cache_only_refund_requires_acknowledgement_and_cache_status(string cacheValue, string acknowledgement, bool enabled, HttpStatusCode status, bool matches)
+        {
+            var options = new IndexerRateLimitOptions(Interval, "X-Search-Cache", "HIT", Interval, enabled);
+            var response = ResponseWith(cacheValue == null ? null : "X-Search-Cache", cacheValue, status);
+            response.Headers.Add("x-search-cache-only", acknowledgement);
+
+            IndexerCacheHitRateLimiter.IsCacheHit(response, options).Should().BeFalse();
+
+            using (IndexerCacheOnlyContext.Enter())
+            {
+                IndexerCacheHitRateLimiter.IsCacheHit(response, options).Should().Be(matches);
+            }
+        }
+
         [Test]
         public async Task execute_should_pass_request_through_unchanged_when_disabled()
         {

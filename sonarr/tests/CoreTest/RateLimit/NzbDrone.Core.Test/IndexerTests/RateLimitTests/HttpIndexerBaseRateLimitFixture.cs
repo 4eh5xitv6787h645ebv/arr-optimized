@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
@@ -12,8 +13,10 @@ using NzbDrone.Core.Indexers;
 using NzbDrone.Core.Indexers.BroadcastheNet;
 using NzbDrone.Core.Indexers.Newznab;
 using NzbDrone.Core.Indexers.Torznab;
+using NzbDrone.Core.IndexerSearch.Definitions;
 using NzbDrone.Core.Parser.Model;
 using NzbDrone.Core.Test.Framework;
+using NzbDrone.Test.Common;
 
 namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
 {
@@ -24,6 +27,7 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
         private HttpRequest _request;
         private List<(TimeSpan RateLimit, string Key, HttpRequest Request)> _seen;
         private string _cacheHeader;
+        private string _cacheOnlyHeader;
         private Func<HttpRequest, HttpRequest> _preRequest;
 
         [SetUp]
@@ -34,6 +38,7 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
 
             _seen = new List<(TimeSpan, string, HttpRequest)>();
             _cacheHeader = "HIT";
+            _cacheOnlyHeader = null;
             _preRequest = r => r;
 
             Subject.Definition = new IndexerDefinition
@@ -49,6 +54,7 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
 
             var generator = new Mock<IIndexerRequestGenerator>();
             generator.Setup(g => g.GetRecentRequests()).Returns(chain);
+            generator.Setup(g => g.GetSearchRequests(It.IsAny<SingleEpisodeSearchCriteria>())).Returns(chain);
             Subject._requestGenerator = generator.Object;
 
             var parser = new Mock<IParseIndexerResponse>();
@@ -63,7 +69,14 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
                     _seen.Add((r.RateLimit, r.RateLimitKey, r));
 
                     var headers = new HttpHeader();
-                    headers.Add("X-Search-Cache", _cacheHeader);
+                    if (_cacheHeader != null)
+                    {
+                        headers.Add("X-Search-Cache", _cacheHeader);
+                    }
+                    if (_cacheOnlyHeader != null)
+                    {
+                        headers.Add("X-Search-Cache-Only", _cacheOnlyHeader);
+                    }
                     return new HttpResponse(r, headers, "<rss/>");
                 });
         }
@@ -152,6 +165,97 @@ namespace NzbDrone.Core.Test.IndexerTests.RateLimitTests
             await Subject.FetchRecent();
 
             _seen.Single().RateLimit.Should().Be(TimeSpan.FromSeconds(2));
+        }
+
+        private void EnableCacheOnly()
+        {
+            IndexerRateLimitOptions.Current = new IndexerRateLimitOptions(
+                TimeSpan.Zero, "X-Search-Cache", null, IndexerRateLimitOptions.GrabRateLimit, true);
+        }
+
+        [TestCase("STALE", "1")]
+        [TestCase("CACHE-ONLY-MISS", "1")]
+        [TestCase("HIT", null)]
+        public async Task cache_only_search_should_send_header_and_leave_success_status_untouched(string cacheStatus, string cacheOnlyEcho)
+        {
+            EnableCacheOnly();
+            _cacheHeader = cacheStatus;
+            _cacheOnlyHeader = cacheOnlyEcho;
+            var before = Interlocked.Read(ref IndexerCacheOnlyContext.Queries);
+            var release = new ReleaseInfo { Title = "Cached release", DownloadUrl = "http://prowlarr.local/release" };
+            Mock.Get(Subject._parser).Setup(p => p.ParseResponse(It.IsAny<IndexerResponse>())).Returns(new[] { release });
+
+            using (IndexerCacheOnlyContext.Enter())
+            {
+                (await Subject.Fetch(new SingleEpisodeSearchCriteria())).Should().ContainSingle().Which.Should().BeSameAs(release);
+            }
+
+            _seen.Single().Request.Headers.GetSingleValue("X-Search-Cache-Only").Should().Be("1");
+            Interlocked.Read(ref IndexerCacheOnlyContext.Queries).Should().Be(before + 1);
+            Mocker.GetMock<IIndexerStatusService>().VerifyNoOtherCalls();
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task cache_only_error_should_leave_failure_status_untouched(bool connectionFailure)
+        {
+            EnableCacheOnly();
+            Exception failure = connectionFailure
+                ? new WebException("Connection failed", WebExceptionStatus.ConnectFailure)
+                : new HttpException(new HttpResponse(_request, new HttpHeader(), Array.Empty<byte>(), HttpStatusCode.ServiceUnavailable));
+            Mocker.GetMock<IHttpClient>()
+                .Setup(c => c.ExecuteAsync(It.IsAny<HttpRequest>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(failure);
+
+            using (IndexerCacheOnlyContext.Enter())
+            {
+                (await Subject.Fetch(new SingleEpisodeSearchCriteria())).Should().BeEmpty();
+            }
+
+            Mocker.GetMock<IHttpClient>().Verify(c => c.ExecuteAsync(_request, default), Times.Once());
+            Mocker.GetMock<IIndexerStatusService>().VerifyNoOtherCalls();
+        }
+
+        [TestCase(null, null)]
+        [TestCase(" ", null)]
+        [TestCase(",;", "1")]
+        [TestCase("MISS", null)]
+        public async Task missing_or_unconfirmed_cache_header_should_stop_before_parsing_paging_or_trying_another_tier(string cacheHeader, string cacheOnlyEcho)
+        {
+            EnableCacheOnly();
+            _cacheHeader = cacheHeader;
+            _cacheOnlyHeader = cacheOnlyEcho;
+            Subject._supportedPageSize = 1;
+            var chain = new IndexerPageableRequestChain();
+            chain.Add(new[]
+            {
+                new IndexerRequest(_request),
+                new IndexerRequest(new HttpRequest("http://prowlarr.local/5/api?t=search&offset=1"))
+            });
+            chain.AddTier(new[] { new IndexerRequest(new HttpRequest("http://prowlarr.local/5/api?t=tvsearch")) });
+            Mock.Get(Subject._requestGenerator).Setup(g => g.GetSearchRequests(It.IsAny<SingleEpisodeSearchCriteria>())).Returns(chain);
+
+            using (IndexerCacheOnlyContext.Enter())
+            {
+                (await Subject.Fetch(new SingleEpisodeSearchCriteria())).Should().BeEmpty();
+            }
+
+            _seen.Should().ContainSingle();
+            Mock.Get(Subject._parser).VerifyNoOtherCalls();
+            Mocker.GetMock<IIndexerStatusService>().VerifyNoOtherCalls();
+            ExceptionVerification.ExpectedWarns(1);
+        }
+
+        [Test]
+        public async Task normal_search_should_keep_status_updates_with_cache_only_setting_enabled()
+        {
+            EnableCacheOnly();
+            _cacheHeader = null;
+
+            await Subject.Fetch(new SingleEpisodeSearchCriteria());
+
+            _seen.Single().Request.Headers.GetSingleValue("X-Search-Cache-Only").Should().BeNull();
+            Mocker.GetMock<IIndexerStatusService>().Verify(s => s.RecordSuccess(5), Times.Once());
         }
 
         [TestCase("HIT", false)]
